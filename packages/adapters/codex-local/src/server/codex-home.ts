@@ -5,7 +5,7 @@ import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
 
 const TRUTHY_ENV_RE = /^(1|true|yes|on)$/i;
-const COPIED_SHARED_FILES = ["config.json", "config.toml", "instructions.md"] as const;
+const COPIED_SHARED_FILES = ["config.json", "instructions.md"] as const;
 const SYMLINKED_SHARED_FILES = ["auth.json"] as const;
 const AUTH_CREDENTIAL_KEYS = /(?:openai[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|session|auth)/i;
 
@@ -15,6 +15,100 @@ function nonEmpty(value: string | undefined): string | null {
 
 export async function pathExists(candidate: string): Promise<boolean> {
   return fs.access(candidate).then(() => true).catch(() => false);
+}
+
+function parseTomlStringValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"')) {
+    const match = /^"((?:\\.|[^"\\])*)"/.exec(trimmed);
+    if (!match) return null;
+    try {
+      return JSON.parse(`"${match[1]}"`) as string;
+    } catch {
+      return match[1] ?? null;
+    }
+  }
+  if (trimmed.startsWith("'")) {
+    const match = /^'([^']*)'/.exec(trimmed);
+    return match?.[1] ?? null;
+  }
+  const bare = /^[A-Za-z0-9_-]+/.exec(trimmed);
+  return bare?.[0] ?? null;
+}
+
+function stripTomlComment(line: string): string {
+  let inBasic = false;
+  let inLiteral = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const char = line[i];
+    if (inBasic) {
+      if (escaped) {
+        escaped = false;
+      } else if (char === "\\") {
+        escaped = true;
+      } else if (char === '"') {
+        inBasic = false;
+      }
+      continue;
+    }
+    if (inLiteral) {
+      if (char === "'") inLiteral = false;
+      continue;
+    }
+    if (char === '"') {
+      inBasic = true;
+      continue;
+    }
+    if (char === "'") {
+      inLiteral = true;
+      continue;
+    }
+    if (char === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+const CODEX_MODEL_PROVIDER_TABLE_RE = /^\s*\[\s*model_providers\s*\.\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)'|([^\]\s]+))\s*\]\s*(?:#.*)?$/;
+
+export function resolveSelectedCodexProviderEnvKey(configToml: string): string | null {
+  const lines = configToml.split(/\r?\n/);
+  let selectedProvider: string | null = null;
+  let currentProvider: string | null = null;
+  let inRootRegion = true;
+  for (const line of lines) {
+    const tableMatch = CODEX_MODEL_PROVIDER_TABLE_RE.exec(line);
+    if (tableMatch) {
+      inRootRegion = false;
+      currentProvider = tableMatch[1]
+        ? parseTomlStringValue(`"${tableMatch[1]}"`)
+        : tableMatch[2] ?? tableMatch[3] ?? null;
+      continue;
+    }
+    if (/^\s*\[/.test(line)) {
+      inRootRegion = false;
+      currentProvider = null;
+      continue;
+    }
+
+    const uncommented = stripTomlComment(line);
+    const assignment = /^\s*([A-Za-z0-9_-]+)\s*=\s*(.*?)\s*$/.exec(uncommented);
+    if (!assignment) continue;
+    const [, key, rawValue] = assignment;
+    if (!selectedProvider && inRootRegion && key === "model_provider") {
+      selectedProvider = parseTomlStringValue(rawValue ?? "");
+      continue;
+    }
+    if (selectedProvider && currentProvider === selectedProvider && key === "env_key") {
+      return parseTomlStringValue(rawValue ?? "");
+    }
+  }
+  return null;
+}
+
+export async function readSelectedCodexProviderEnvKey(codexHome: string): Promise<string | null> {
+  const configToml = await fs.readFile(path.join(codexHome, "config.toml"), "utf8").catch(() => null);
+  return configToml === null ? null : resolveSelectedCodexProviderEnvKey(configToml);
 }
 
 function hasUsableAuthPayload(authPayload: unknown): boolean {
@@ -172,9 +266,9 @@ export async function ensureSymlink(target: string, source: string): Promise<voi
   await createExpectedSymlink(target, source);
 }
 
-async function ensureCopiedFile(target: string, source: string): Promise<void> {
+async function ensureCopiedFile(target: string, source: string, options: { overwrite?: boolean } = {}): Promise<void> {
   const existing = await fs.lstat(target).catch(() => null);
-  if (existing) return;
+  if (existing && !options.overwrite) return;
   await ensureParentDir(target);
   await fs.copyFile(source, target);
 }
@@ -236,6 +330,13 @@ export async function seedManagedCodexHome(
       const source = path.join(sourceHome, name);
       if (!(await pathExists(source))) continue;
       await ensureCopiedFile(path.join(targetHome, name), source);
+    }
+
+    const configTomlSource = path.join(sourceHome, "config.toml");
+    if (await pathExists(configTomlSource)) {
+      const configTomlTarget = path.join(targetHome, "config.toml");
+      await ensureCopiedFile(configTomlTarget, configTomlSource, { overwrite: true });
+      await fs.rm(`${configTomlTarget}.paperclip-backup`, { force: true });
     }
 
     await onLog(

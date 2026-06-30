@@ -49,6 +49,7 @@ import {
   isManagedCodexHomePath,
   pathExists,
   prepareManagedCodexHome,
+  readSelectedCodexProviderEnvKey,
   resolveManagedCodexHomeDir,
   resolveSharedCodexHomeDir,
   seedManagedCodexHome,
@@ -377,6 +378,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     typeof envConfig.OPENAI_API_KEY === "string" && envConfig.OPENAI_API_KEY.trim().length > 0
       ? envConfig.OPENAI_API_KEY.trim()
       : null;
+  const openAiApiKeyConfigured = Object.prototype.hasOwnProperty.call(envConfig, "OPENAI_API_KEY");
+  const hostOpenAiApiKey =
+    typeof process.env.OPENAI_API_KEY === "string" && process.env.OPENAI_API_KEY.trim().length > 0
+      ? process.env.OPENAI_API_KEY.trim()
+      : null;
+  const effectiveOpenAiApiKey = configuredOpenAiApiKey ?? (openAiApiKeyConfigured ? null : hostOpenAiApiKey);
   // A configured CODEX_HOME that lives under the Paperclip-managed company tree
   // (the per-agent home set by the server isolation guard) still needs auth
   // seeded — it ships with no credentials and OPENAI_API_KEY="" by default.
@@ -387,11 +394,11 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     isManagedCodexHomePath(process.env, agent.companyId, configuredCodexHome);
   if (configuredCodexHome == null) {
     await prepareManagedCodexHome(process.env, onLog, agent.companyId, {
-      apiKey: configuredOpenAiApiKey,
+      apiKey: effectiveOpenAiApiKey,
     });
   } else if (configuredHomeIsManaged) {
     await seedManagedCodexHome(configuredCodexHome, process.env, onLog, {
-      apiKey: configuredOpenAiApiKey,
+      apiKey: effectiveOpenAiApiKey,
     });
   }
   const defaultCodexHome = resolveManagedCodexHomeDir(process.env, agent.companyId);
@@ -405,7 +412,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const effectiveHomeIsManaged = configuredCodexHome == null || configuredHomeIsManaged;
   if (
     effectiveHomeIsManaged &&
-    !configuredOpenAiApiKey &&
+    !effectiveOpenAiApiKey &&
     !(await codexHomeHasUsableAuth(effectiveCodexHome))
   ) {
     throw new Error(
@@ -564,6 +571,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       executionTargetIsRemote,
       executionCwd: effectiveExecutionCwd,
     });
+    if (effectiveOpenAiApiKey && !hasNonEmptyEnvValue(env, "OPENAI_API_KEY")) {
+      env.OPENAI_API_KEY = effectiveOpenAiApiKey;
+    }
     if (runtimeServiceIntents.length > 0) {
       env.PAPERCLIP_RUNTIME_SERVICE_INTENTS_JSON = JSON.stringify(runtimeServiceIntents);
     }
@@ -574,6 +584,15 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       env.PAPERCLIP_RUNTIME_PRIMARY_URL = runtimePrimaryUrl;
     }
     env.CODEX_HOME = remoteCodexHome ?? effectiveCodexHome;
+    const selectedProviderEnvKey = await readSelectedCodexProviderEnvKey(effectiveCodexHome);
+    if (
+      selectedProviderEnvKey &&
+      selectedProviderEnvKey !== "OPENAI_API_KEY" &&
+      !hasNonEmptyEnvValue(env, selectedProviderEnvKey) &&
+      hasNonEmptyEnvValue(env, "OPENAI_API_KEY")
+    ) {
+      env[selectedProviderEnvKey] = env.OPENAI_API_KEY;
+    }
     if (!hasExplicitApiKey && authToken) {
       env.PAPERCLIP_API_KEY = authToken;
     }

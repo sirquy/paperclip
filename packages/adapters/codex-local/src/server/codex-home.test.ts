@@ -8,6 +8,7 @@ import {
   isManagedCodexHomePath,
   prepareManagedCodexHome,
   reconcileManagedCodexHome,
+  resolveSelectedCodexProviderEnvKey,
   seedManagedCodexHome,
 } from "./codex-home.js";
 
@@ -198,6 +199,99 @@ describe("codex managed home", () => {
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("refreshes config.toml from the shared Codex home so the selected custom provider config stays current", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-home-provider-config-"));
+    try {
+      const sharedCodexHome = path.join(root, "shared-codex-home");
+      const paperclipHome = path.join(root, "paperclip-home");
+      const managedCodexHome = path.join(
+        paperclipHome,
+        "instances",
+        "default",
+        "companies",
+        "company-1",
+        "agents",
+        "agent-7",
+        "codex-home",
+      );
+      const sharedConfig = path.join(sharedCodexHome, "config.toml");
+      const managedConfig = path.join(managedCodexHome, "config.toml");
+      const managedConfigBackup = `${managedConfig}.paperclip-backup`;
+
+      await fs.mkdir(sharedCodexHome, { recursive: true });
+      await fs.mkdir(managedCodexHome, { recursive: true });
+      await fs.writeFile(path.join(sharedCodexHome, "auth.json"), '{"token":"shared"}\n', "utf8");
+      await fs.writeFile(
+        sharedConfig,
+        [
+          'model = "gpt-5.1-codex"',
+          'model_provider = "quotacheap"',
+          "",
+          "[model_providers.quotacheap]",
+          'name = "Quota Cheap"',
+          'base_url = "https://quota-cheap.example/v1"',
+          'env_key = "QUOTACHEAP_API_KEY"',
+          'wire_api = "responses"',
+          "",
+          "[model_providers.stale]",
+          'base_url = "https://stale-source.example/v1"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(
+        managedConfig,
+        [
+          'model = "gpt-5.1-codex"',
+          'model_provider = "stale"',
+          "",
+          "[model_providers.stale]",
+          'base_url = "https://old-managed.example/v1"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      await fs.writeFile(managedConfigBackup, 'model_provider = "older-backup"\n', "utf8");
+
+      await seedManagedCodexHome(
+        managedCodexHome,
+        {
+          CODEX_HOME: sharedCodexHome,
+          PAPERCLIP_HOME: paperclipHome,
+          PAPERCLIP_INSTANCE_ID: "default",
+        },
+        async () => {},
+      );
+
+      const content = await fs.readFile(managedConfig, "utf8");
+      expect(content).toContain('model_provider = "quotacheap"');
+      expect(content).toContain("[model_providers.quotacheap]");
+      expect(content).toContain('base_url = "https://quota-cheap.example/v1"');
+      expect(content).toContain('env_key = "QUOTACHEAP_API_KEY"');
+      expect(content).not.toContain("https://old-managed.example/v1");
+      await expect(fs.access(managedConfigBackup)).rejects.toThrow();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the env_key for the selected root model_provider", () => {
+    expect(resolveSelectedCodexProviderEnvKey([
+      'model_provider = "quotacheap"',
+      "",
+      "[profiles.dev]",
+      'model_provider = "profile-provider"',
+      "",
+      "[model_providers.quotacheap]",
+      'base_url = "https://quota-cheap.example/v1"',
+      'env_key = "QUOTACHEAP_API_KEY"',
+      "",
+      "[model_providers.profile-provider]",
+      'env_key = "WRONG_KEY"',
+      "",
+    ].join("\n"))).toBe("QUOTACHEAP_API_KEY");
   });
 
 });

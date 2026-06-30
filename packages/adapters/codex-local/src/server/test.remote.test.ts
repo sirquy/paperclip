@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 
@@ -84,6 +85,7 @@ describe("codex remote environment diagnostics", () => {
   afterEach(() => {
     vi.clearAllMocks();
     delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_HOME;
   });
 
   it("stages managed CODEX_HOME in an isolated runtime dir and keeps the probe cwd on the original remote workspace", async () => {
@@ -187,8 +189,86 @@ describe("codex remote environment diagnostics", () => {
     const probeCall = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as
       | [string, AdapterExecutionTarget, string, string[], { cwd: string; env: Record<string, string> }]
       | undefined;
-    expect(probeCall?.[4].env.CODEX_HOME).toContain("/remote/workspace/.paperclip-runtime/codex/probe-home-codex-envtest-");
+    expect(probeCall?.[4].env.CODEX_HOME).toBe(
+      "/remote/workspace/.paperclip-runtime/runs/test/workspace/.paperclip-runtime/codex/home",
+    );
     expect(probeCall?.[4].env.CODEX_HOME?.startsWith("/tmp/")).toBe(false);
     expect(probeCall?.[3]).toContain("--skip-git-repo-check");
+    const runtimeCalls = prepareAdapterExecutionTargetRuntime.mock.calls as unknown as Array<[
+      { assets?: Array<{ key: string; localDir: string }> },
+    ]>;
+    expect(runtimeCalls[0]?.[0].assets?.[0]?.key).toBe("home");
+    expect(runtimeCalls[0]?.[0].assets?.[0]?.localDir).toContain(`${os.tmpdir()}/paperclip-codex-probe-`);
+  });
+
+  it("copies shared config.toml into API-key hello probes so custom model_provider routing is preserved", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-envtest-config-"));
+    const sharedCodexHome = path.join(root, ".codex");
+    const workspace = path.join(root, "workspace");
+    try {
+      await fs.mkdir(sharedCodexHome, { recursive: true });
+      await fs.writeFile(
+        path.join(sharedCodexHome, "config.toml"),
+        [
+          'model_provider = "quotacheap"',
+          "",
+          "[model_providers.quotacheap]",
+          'base_url = "https://quota-cheap.example/v1"',
+          'env_key = "QUOTACHEAP_API_KEY"',
+          'wire_api = "responses"',
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      process.env.CODEX_HOME = sharedCodexHome;
+      let capturedConfigToml = "";
+      (runAdapterExecutionTargetProcess as unknown as {
+        mockImplementationOnce(fn: (...args: unknown[]) => Promise<unknown>): unknown;
+      }).mockImplementationOnce(async (...args: unknown[]) => {
+        const opts = args[4];
+        const env = (opts as { env?: Record<string, string> }).env ?? {};
+        capturedConfigToml = await fs.readFile(path.join(env.CODEX_HOME, "config.toml"), "utf8");
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          stdout: [
+            "{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"hello\"}}",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1}}",
+          ].join("\n"),
+          stderr: "",
+          pid: 123,
+          startedAt: new Date().toISOString(),
+        };
+      });
+
+      const result = await testEnvironment({
+        companyId: "company-1",
+        adapterType: "codex_local",
+        config: {
+          command: "codex",
+          cwd: workspace,
+          env: {
+            OPENAI_API_KEY: "qc-test",
+          },
+        },
+        executionTarget: null,
+      });
+
+      expect(result.status).toBe("pass");
+      const probeCall = runAdapterExecutionTargetProcess.mock.calls[0] as unknown as
+        | [string, null, string, string[], { cwd: string; env: Record<string, string> }]
+        | undefined;
+      expect(probeCall?.[2]).toBe("codex");
+      expect(probeCall?.[4].env.CODEX_HOME).toContain(`${os.tmpdir()}/paperclip-codex-probe-`);
+      expect(probeCall?.[4].env.QUOTACHEAP_API_KEY).toBe("qc-test");
+      expect(probeCall?.[4].env._PAPERCLIP_CODEX_CONFIG_TOML).toBeUndefined();
+      expect(capturedConfigToml).toContain('model_provider = "quotacheap"');
+      expect(capturedConfigToml).toContain("[model_providers.quotacheap]");
+      expect(capturedConfigToml).toContain('base_url = "https://quota-cheap.example/v1"');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 });

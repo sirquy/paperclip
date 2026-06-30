@@ -24,7 +24,7 @@ import { parseCodexJsonl } from "./parse.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { codexHomeDir, readCodexAuthInfo } from "./quota.js";
 import { buildCodexExecArgs } from "./codex-args.js";
-import { prepareManagedCodexHome } from "./codex-home.js";
+import { prepareManagedCodexHome, readSelectedCodexProviderEnvKey, resolveSharedCodexHomeDir } from "./codex-home.js";
 
 function summarizeStatus(checks: AdapterEnvironmentCheck[]): AdapterEnvironmentTestResult["status"] {
   if (checks.some((check) => check.level === "error")) return "fail";
@@ -79,6 +79,10 @@ async function prepareCodexHelloProbe(input: {
 }> {
   let preparedRuntime: Awaited<ReturnType<typeof prepareAdapterExecutionTargetRuntime>> | null = null;
   let preparedRuntimeWorkspaceLocalDir: string | null = null;
+  const sharedCodexHome = resolveSharedCodexHomeDir({ ...process.env, ...input.env });
+  const sharedConfigToml = await fs
+    .readFile(path.join(sharedCodexHome, "config.toml"), "utf8")
+    .catch(() => null);
 
   const cleanup = async () => {
     await preparedRuntime?.restoreWorkspace().catch(() => {});
@@ -126,23 +130,66 @@ async function prepareCodexHelloProbe(input: {
   }
 
   if (input.probeApiKey) {
-    const probeHome = input.targetIsRemote
-      ? path.posix.join(input.cwd, ".paperclip-runtime", "codex", `probe-home-${input.runId}`)
-      : path.join(os.tmpdir(), `paperclip-codex-probe-${input.runId}`);
+    const probeHome = await fs.mkdtemp(path.join(os.tmpdir(), `paperclip-codex-probe-${input.runId}-`));
+    await fs.writeFile(path.join(probeHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: input.probeApiKey }), {
+      mode: 0o600,
+    });
+    if (sharedConfigToml !== null) {
+      await fs.writeFile(path.join(probeHome, "config.toml"), sharedConfigToml, "utf8");
+    }
+    const selectedProviderEnvKey = await readSelectedCodexProviderEnvKey(probeHome);
+    const probeEnv: Record<string, string> = { ...input.env, CODEX_HOME: probeHome };
+    if (
+      selectedProviderEnvKey &&
+      selectedProviderEnvKey !== "OPENAI_API_KEY" &&
+      !isNonEmpty(probeEnv[selectedProviderEnvKey]) &&
+      isNonEmpty(probeEnv.OPENAI_API_KEY)
+    ) {
+      probeEnv[selectedProviderEnvKey] = probeEnv.OPENAI_API_KEY;
+    }
+    const cleanupProbeHome = async () => {
+      await fs.rm(probeHome, { recursive: true, force: true }).catch(() => {});
+    };
+
+    if (input.targetIsRemote) {
+      preparedRuntimeWorkspaceLocalDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), `paperclip-codex-envtest-${input.runId}-`),
+      );
+      preparedRuntime = await prepareAdapterExecutionTargetRuntime({
+        runId: input.runId,
+        target: input.target,
+        adapterKey: "codex",
+        workspaceLocalDir: preparedRuntimeWorkspaceLocalDir,
+        workspaceRemoteDir: input.cwd,
+        installCommand: SANDBOX_INSTALL_COMMAND,
+        detectCommand: input.command,
+        assets: [
+          {
+            key: "home",
+            localDir: probeHome,
+            followSymlinks: true,
+          },
+        ],
+      });
+
+      return {
+        command: input.command,
+        args: input.args,
+        env: preparedRuntime.assetDirs.home
+          ? { ...probeEnv, CODEX_HOME: preparedRuntime.assetDirs.home }
+          : { ...probeEnv },
+        cleanup: async () => {
+          await cleanup();
+          await cleanupProbeHome();
+        },
+      };
+    }
+
     return {
-      command: "sh",
-      args: [
-        "-c",
-        'set -e; mkdir -p "$CODEX_HOME"; umask 077; printf "%s" "$_PAPERCLIP_CODEX_AUTH_JSON" > "$CODEX_HOME/auth.json"; unset _PAPERCLIP_CODEX_AUTH_JSON; trap \'rm -rf "$CODEX_HOME"\' EXIT INT TERM; "$0" "$@"',
-        input.command,
-        ...input.args,
-      ],
-      env: {
-        ...input.env,
-        CODEX_HOME: probeHome,
-        _PAPERCLIP_CODEX_AUTH_JSON: JSON.stringify({ OPENAI_API_KEY: input.probeApiKey }),
-      },
-      cleanup,
+      command: input.command,
+      args: input.args,
+      env: probeEnv,
+      cleanup: cleanupProbeHome,
     };
   }
 
